@@ -18,6 +18,32 @@ NewWithOptions(driver Driver, namespace, domain string, options Options) (*Limit
 可选 `QuotaDriver` 发布动态配置；不支持的可选能力返回 `ErrUnsupported` / `NotCharged`。
 `Rule`、`Validate`、`Evaluate`、`EvaluateManaged` 和 `ApplyQuotas` 保持为离线纯计算工具。
 
+## 准入调用链
+
+```mermaid
+flowchart TD
+  A["Allow / Wait"] --> V["快照并校验 Charges"]
+  V --> D["Driver.Admit：读取当前策略、债务及后端时间"]
+  D --> G{"所有维度均可扣费？"}
+  G -->|是| C["原子提交整批债务"]
+  C -->|确认提交| S["返回成功"]
+  G -->|否| H["返回 Limited 和 RetryAfter"]
+  H -->|Allow| U["交回调用方"]
+  H -->|Wait| W["按上下文等待，再尝试准入"]
+  W -->|继续| V
+  W -->|取消| N["返回 NotCharged"]
+  D -->|驱动失败| E["按驱动结果返回记账确定性"]
+  C -->|提交结果不明| X["返回 Unknown"]
+```
+
+一次申请可以覆盖多个配额。退避期间没有额度预留，重新尝试时会读取当时的策略和债务。[公开入口](../managed.go#L55) · [等待循环](../pacelock.go#L298) · [多维决策](../gcra.go#L74)
+
+### 待验证：消费者重启后是否重复申请额度？
+
+当扣费已提交、调用方收到 `Unknown` 时，消息重投可能发起第二笔准入。请求结构只携带作用域和扣费项。现有测试验证了 PG 丢答复后从独立连接可见已提交债务，以及 Redis 传输层在丢答复时单次派发的扣费次数。[请求结构](../managed.go#L25) · [PG 丢答复测试](../tests/contracts/postgres_test.go#L139) · [Redis 丢答复测试](../driver/redis/transport_test.go#L338)
+
+在目标消费者的测试环境中，使用同一个业务消息 ID 和足以允许两次扣费的额度。在首次提交后丢弃答复，确认调用方得到 `Unknown`，在消息确认前终止消费者并重投。记录两次投递的业务 ID、准入派发次数、后端债务变化和业务副作用次数，对照消费者约定的幂等策略判断结果。分别观察重复扣费和重复执行业务，两者可能发生在不同阶段。
+
 ## 后端权威策略
 
 默认 `New` 构造动态 Limiter。控制面以 `UpdateQuotas` 发布正数且单调递增的 Revision，最大 9007199254740991；数据面只发送 `Charge{Name, Cost}`。同版本同有效策略只读成功，旧版本或同版本冲突返回 `ErrPolicyMismatch`。更新不读取、重置、重标定或缩短旧债务；缩小 Burst 后超过容量的债务继续自然恢复。`Rate=0` 暂停，准入返回 `ErrPaused` / `NotCharged`；缺失配置返回 `ErrPolicyMissing`，不默认无限额度。
